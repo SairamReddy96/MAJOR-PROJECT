@@ -2,38 +2,27 @@
 Waste Classifier — Raspberry Pi 4 Model B
 ==========================================
 Optimised specifically for Pi 4B:
-  - pigpio  : hardware PWM servo (jitter-free on GPIO 12)
-  - gpiozero: stepper + buzzer GPIO (clean, Pi 4 tested)
-  - TFLite  : fast MobileNetV2 inference on ARM Cortex-A72
+  - pigpio     : hardware PWM servo (jitter-free on GPIO 12)
+  - gpiozero   : stepper + buzzer GPIO (clean, Pi 4 tested)
+  - TensorFlow : loads .keras model directly — no TFLite needed
 
 Hardware wiring (BCM pin numbering):
-  Web Camera          → USB port  (index 1)
-  Stepper driver IN1  → GPIO 8
-  Stepper driver IN2  → GPIO 9
-  Stepper driver IN3  → GPIO 10
-  Stepper driver IN4  → GPIO 11
-  Servo signal        → GPIO 12   ← hardware PWM pin on Pi 4
-  Active Buzzer (+)   → GPIO 17   ← digital HIGH/LOW
-  GND                 → any GND pin
+  Web Camera          -> USB port  (index 1)
+  Stepper driver IN1  -> GPIO 8
+  Stepper driver IN2  -> GPIO 9
+  Stepper driver IN3  -> GPIO 10
+  Stepper driver IN4  -> GPIO 11
+  Servo signal        -> GPIO 12   (hardware PWM pin on Pi 4)
+  Active Buzzer (+)   -> GPIO 17   (digital HIGH/LOW)
+  GND                 -> any GND pin
 
 Install dependencies:
   sudo apt install pigpio python3-pigpio -y
   sudo systemctl enable pigpiod && sudo systemctl start pigpiod
-  pip install opencv-python tflite-runtime numpy gpiozero
-
-Convert your model once (run on Pi or PC):
-  pip install tensorflow
-  python3 -c "
-  import tensorflow as tf
-  m = tf.keras.models.load_model('waste_classifier_efficientnetv2.keras')
-  converter = tf.lite.TFLiteConverter.from_keras_model(m)
-  tflite_model = converter.convert()
-  open('waste_classifier.tflite', 'wb').write(tflite_model)
-  print('Done')
-  "
+  pip install opencv-python tensorflow numpy gpiozero
 
 Run:
-  python3 raspberry_pi4_waste_classifier.py
+  python3 hardware.py
 """
 
 import cv2
@@ -41,17 +30,9 @@ import time
 import threading
 import numpy as np
 import pigpio
+import tensorflow as tf
 from gpiozero import OutputDevice
 
-# ── Try TFLite first, fall back to full TensorFlow ────────────────────────────
-try:
-    import tflite_runtime.interpreter as tflite
-    USE_TFLITE = True
-    print("[Model] Using TFLite runtime (faster on Pi 4)")
-except ImportError:
-    import tensorflow as tf
-    USE_TFLITE = False
-    print("[Model] TFLite not found — falling back to TensorFlow")
 
 # ── Pin map (BCM) ──────────────────────────────────────────────────────────────
 STEPPER_PINS  = [8, 9, 10, 11]   # IN1-IN4 on ULN2003 / stepper driver
@@ -79,10 +60,9 @@ SERVO_OPEN_US = 2400              # ~180° (fully open)
 SERVO_FREQ    = 50                # Hz
 
 # ── Model ──────────────────────────────────────────────────────────────────────
-TFLITE_MODEL_PATH = 'waste_classifier.tflite'
-KERAS_MODEL_PATH  = 'waste_classifier_efficientnetv2.keras'
-CLASS_NAMES       = ["e-waste", "non-recyclable", "recyclable"]
-INPUT_SIZE        = (224, 224)   # EfficientNetV2-S default input size
+KERAS_MODEL_PATH = 'waste_classifier_efficientnetv2.keras'
+CLASS_NAMES      = ["e-waste", "non-recyclable", "recyclable"]
+INPUT_SIZE       = (224, 224)   # EfficientNetV2-S default input size
 
 # ── HUD colors (BGR) ──────────────────────────────────────────────────────────
 COLOR_MAP = {
@@ -95,31 +75,17 @@ COLOR_MAP = {
 # Model loader
 # ══════════════════════════════════════════════════════════════════════════════
 def load_model():
-    if USE_TFLITE:
-        interp = tflite.Interpreter(model_path=TFLITE_MODEL_PATH)
-        interp.allocate_tensors()
-        return interp
-    else:
-        return tf.keras.models.load_model(KERAS_MODEL_PATH)
+    print("[Model] Loading waste_classifier_efficientnetv2.keras ...")
+    return tf.keras.models.load_model(KERAS_MODEL_PATH)
 
 def classify_frame(frame: np.ndarray, model) -> tuple[str, float]:
     img = cv2.resize(frame, INPUT_SIZE)
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)          # EfficientNetV2 expects RGB
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)   # EfficientNetV2 expects RGB
     img = img.astype(np.float32)
-    # EfficientNetV2 preprocessing: scales pixels to [-1, 1]
-    img = (img - 127.5) / 127.5
+    img = (img - 127.5) / 127.5                  # scale to [-1, 1]
     img = np.expand_dims(img, axis=0)
-
-    if USE_TFLITE:
-        inp = model.get_input_details()[0]
-        out = model.get_output_details()[0]
-        model.set_tensor(inp['index'], img)
-        model.invoke()
-        preds = model.get_tensor(out['index'])[0]
-    else:
-        preds = model.predict(img, verbose=0)[0]
-
-    idx        = int(np.argmax(preds))
+    preds = model.predict(img, verbose=0)[0]
+    idx   = int(np.argmax(preds))
     return CLASS_NAMES[idx], float(preds[idx])
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -266,7 +232,7 @@ class MotionDetector:
 # ══════════════════════════════════════════════════════════════════════════════
 def main():
     # ── Model ─────────────────────────────────────────────────────────────────
-    print("[System] Loading EfficientNetV2 model...")
+    print("[System] Loading model — this may take ~30s on Pi 4...")
     model = load_model()
     print("[System] Model ready.")
 
